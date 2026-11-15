@@ -201,7 +201,60 @@ def topo_from_edges(n, edges):
     return succ, topo
 
 
-def order_embedding_from_spectral(spec, edges, dim=8):
+def envelopes_by_level(F, succ, topo, delta):
+    """Ancestor-max / descendant-min, one topological level at a time.
+
+    Runs on GPU. A node's level is one more than its deepest driver, so every
+    driver is already finished when that level is updated.
+    """
+    n = F.shape[0]
+    level = np.zeros(n, np.int32)
+    for u in topo:
+        lu = int(level[u])
+        for v in succ[u]:
+            nv = lu + 1
+            if level[v] < nv:
+                level[v] = nv
+    eu = np.asarray([u for u, vs in enumerate(succ) for v in vs], dtype=np.int64)
+    ev = np.asarray([v for vs in succ for v in vs], dtype=np.int64)
+    if eu.size == 0:
+        return F.copy(), F.copy()
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    Ft = torch.as_tensor(np.ascontiguousarray(F), dtype=torch.float32, device=device)
+    eu_t = torch.as_tensor(eu, dtype=torch.long, device=device)
+    ev_t = torch.as_tensor(ev, dtype=torch.long, device=device)
+    lv_t = torch.as_tensor(level, dtype=torch.long, device=device)
+    delta_t = torch.as_tensor(np.ascontiguousarray(delta), dtype=torch.float32, device=device)
+    U = Ft.clone()
+    L = Ft.clone()
+    max_lv = int(level.max())
+    for lv in range(1, max_lv + 1):
+        m = lv_t[ev_t] == lv
+        if not bool(m.any()):
+            continue
+        src = U[eu_t[m]] + delta_t
+        U.scatter_reduce_(0, ev_t[m][:, None].expand_as(src), src, reduce="amax", include_self=True)
+    for lv in range(max_lv - 1, -1, -1):
+        m = lv_t[eu_t] == lv
+        if not bool(m.any()):
+            continue
+        src = L[ev_t[m]] - delta_t
+        L.scatter_reduce_(0, eu_t[m][:, None].expand_as(src), src, reduce="amin", include_self=True)
+    if device.startswith("cuda"):
+        torch.cuda.synchronize()
+    return U.detach().cpu().numpy(), L.detach().cpu().numpy()
+
+
+def parts_from_quantiles(S):
+    """K=4 parts from one score column per candidate. S is [N, P] on GPU.
+
+    Three thresholds, then a comparison. No sort index is built.
+    """
+    q = torch.quantile(S, torch.tensor([0.25, 0.50, 0.75], device=S.device, dtype=S.dtype), dim=0)
+    return (S > q[0:1]).long() + (S > q[1:2]).long() + (S > q[2:3]).long()
+
+
+def order_embedding_from_spectral(spec, edges, dim=8, standardize=True):
     """X = [X_spec | X_max | X_min] on the cell coordinates already on GPU.
 
     spec is the smallest nontrivial bipartite-Laplacian eigenvectors.
@@ -223,20 +276,29 @@ def order_embedding_from_spectral(spec, edges, dim=8):
     ptp = np.maximum(np.ptp(F, axis=0), 1e-12)
     F = (F - F.min(0)) / ptp
     std = np.maximum(F.std(0), 1e-12)
-    Xs = F / std
+    # delta only keeps the envelope strictly increasing. It is not column scaling.
     delta = 1e-4 * std
-    U = F.copy()
-    L = F.copy()
-    for u in topo:
-        for v in succ[u]:
-            np.maximum(U[v], U[u] + delta, out=U[v])
-    for u in reversed(topo):
-        for v in succ[u]:
-            np.minimum(L[u], L[v] - delta, out=L[u])
+    U, L = envelopes_by_level(F, succ, topo, delta)
     Xo = np.concatenate((U, L), axis=1)
-    Xo = Xo / np.maximum(Xo.std(0), 1e-12)
+    if standardize:
+        Xs = F / std
+        Xo = Xo / np.maximum(Xo.std(0), 1e-12)
+    else:
+        # Caller will row-normalize. Column std would shrink the length gaps first.
+        Xs = F
     X = np.concatenate((Xs, Xo), axis=1).astype(np.float32)
     return torch.from_numpy(X).to(device)
+
+
+def augmented_spherical(X):
+    """Row-normalize [X, 1]. Positive scale, so sign(x w + b) is unchanged.
+
+    The bias is the last coordinate. Do not add another bias outside.
+    """
+    ones = torch.ones(X.shape[0], 1, device=X.device, dtype=X.dtype)
+    aug = torch.cat([X, ones], dim=1)
+    nrm = torch.linalg.vector_norm(aug, dim=1, keepdim=True).clamp_min(1e-12)
+    return aug / nrm, nrm.squeeze(1)
 
 # main function to run the partitioner
 def run_partitioner(design_root, design, device, tag, result_root, N_CMA_ITE, KWAY, UB, drivers_path=None, lambda_f=1.0):
@@ -297,7 +359,7 @@ def run_partitioner(design_root, design, device, tag, result_root, N_CMA_ITE, KW
         # K=2: affine halfspace sign(Xw+b). K>2: HySpecPro argmax projection.
         use_affine = (K == 2)
         dec = "affine" if use_affine else f"proj-{K}"
-        print(f"J = C + {lambda_f} * F_net, drivers on {known}/{net_cnt} nets, decoder={dec}")
+        print(f"J = C + {lambda_f} * D_quot, drivers on {known}/{net_cnt} nets, decoder={dec}")
 
     # batch evaluation function
     def evaluation(g, population):
@@ -330,11 +392,13 @@ def run_partitioner(design_root, design, device, tag, result_root, N_CMA_ITE, KW
                     penalty = 50.0 * torch.sum(torch.relu(weight_mat - th_u) + torch.relu(th_l - weight_mat), dim=1)
                 feedback = torch.zeros(B, device=device)
                 if driver_of_net is not None:
+                    # D_quot: ordered part pairs with at least one driver->sink. K=2 so 0, 1, or 2.
                     known = driver_of_net >= 0
                     drv_part = assign_b[driver_of_net.clamp(min=0)]
-                    back_01 = ((drv_part > 0.5) & (net_sum1 < deg_col) & known.unsqueeze(1)).sum(0)
-                    back_10 = ((drv_part < 0.5) & (net_sum1 > 0.0) & known.unsqueeze(1)).sum(0)
-                    feedback = torch.minimum(back_01, back_10).float()
+                    known_b = known.unsqueeze(1)
+                    has_01 = ((drv_part < 0.5) & (net_sum1 > 0.0) & known_b).any(dim=0)
+                    has_10 = ((drv_part > 0.5) & (net_sum1 < deg_col) & known_b).any(dim=0)
+                    feedback = (has_01.to(torch.float32) + has_10.to(torch.float32))
             else:
                 # K-way cut: a net is cut if it touches more than one part.
                 parts_present = []
@@ -380,107 +444,177 @@ def run_partitioner(design_root, design, device, tag, result_root, N_CMA_ITE, KW
             return score
 
     # conduct CMA-ES
+    def _cma_one_embed(embed, x0=None, cma_stds=None, inject_pure_spec=None, tag=""):
+        """One CMA run. Affine: params = [w | b]. Returns (best_sol, best_score, best_wb).
+
+        Warm-start uses Hansen/pycma CMA_stds (per-coord multipliers of sigma0)
+        and optional pure-spectral candidate injection into the first ask().
+        """
+        N_nodes, N_embed = embed.shape
+        N_cma_ite = 50
+        best_solution = None
+        best_score = None
+        best_wb = None
+        best_wb_f = float("inf")
+        sigma = 0.3
+        Np = 3  # popsize = N_batch * Np * Ns
+        Ns = 1
+        Na = 1
+        # ASN already stores b as the last column of a unit row. No second bias.
+        asn = os.environ.get("HYSP_ASN", "0") == "1" and use_affine
+        cma_dim = N_embed if asn else ((N_embed + 1) if use_affine else (N_embed * K * Na))
+        if x0 is None:
+            x0 = np.zeros(cma_dim, dtype=np.float64)
+        else:
+            x0 = np.asarray(x0, dtype=np.float64).reshape(-1)
+            if x0.size != cma_dim:
+                raise ValueError(f"x0 dim {x0.size} != cma_dim {cma_dim}")
+        opts = {"popsize": N_batch * Np * Ns}
+        if cma_stds is not None:
+            stds = np.asarray(cma_stds, dtype=np.float64).reshape(-1)
+            if stds.size != cma_dim:
+                raise ValueError(f"CMA_stds dim {stds.size} != cma_dim {cma_dim}")
+            opts["CMA_stds"] = stds
+        if tag:
+            print(f"CMA start {tag}: dim={cma_dim} sigma0={sigma} "
+                  f"x0_norm={np.linalg.norm(x0):.4g} "
+                  f"stds_UL={None if cma_stds is None else float(np.asarray(cma_stds).reshape(-1)[min(8, cma_dim-1)])}")
+        es = cma.CMAEvolutionStrategy(x0, sigma, opts)
+        unchange_cnt = 0
+        global_min = 1e18
+        injected_once = False
+        for _it in range(N_cma_ite):
+            if unchange_cnt >= 5:
+                break
+            assign_W = es.ask()
+            # Hybrid candidate injection: force a few pure-spectral individuals
+            # (UL weights = 0) into the first generation (Hansen-style inject).
+            if (not injected_once) and inject_pure_spec is not None and use_affine:
+                inj = np.asarray(inject_pure_spec, dtype=np.float64).reshape(-1)
+                n_inj = min(8, len(assign_W))
+                for i in range(n_inj):
+                    assign_W[i] = inj.copy()
+                injected_once = True
+            assign_W_np = np.array(assign_W, dtype=np.float32)
+            temp_score_list = []
+            if use_affine:
+                wb = torch.from_numpy(assign_W_np).to(device).float()
+                if asn:
+                    logits = embed @ wb.T
+                else:
+                    w = wb[:, :N_embed]
+                    b = wb[:, N_embed]
+                    logits = embed @ w.T + b
+                    del w, b
+                solution = (logits > 0).to(PARTITION_DTYPE)
+                del wb, logits
+                score = evaluation(g, solution)
+                temp_score_list.append(score.detach())
+                # track best continuous wb among this generation's discrete winners
+                sc_cpu = score.detach().float().cpu()
+                gen_best_i = int(torch.argmin(sc_cpu).item())
+                gen_best_f = float(sc_cpu[gen_best_i].item())
+                if gen_best_f < best_wb_f:
+                    best_wb_f = gen_best_f
+                    best_wb = assign_W_np[gen_best_i].astype(np.float64).copy()
+                if best_score is None:
+                    best_score = score.detach()
+                    best_solution = solution.detach()
+                else:
+                    mask = score < best_score
+                    best_score[mask] = score[mask]
+                    best_solution[:, mask] = solution[:, mask].detach()
+                    del mask
+                del solution, score
+            else:
+                assign_W_torch = torch.from_numpy(assign_W_np).reshape(-1, Na, N_embed, K).to(device).float()
+                for s in range(Ns):
+                    assign_W_torch_s = assign_W_torch[N_batch * Np * s : N_batch * Np * (s + 1)]
+                    if K == 2:
+                        w_delta = (assign_W_torch_s[..., 1] - assign_W_torch_s[..., 0]).sum(dim=1)
+                        logits_delta = embed @ w_delta.T
+                        solution = (logits_delta > 0).to(PARTITION_DTYPE)
+                        del w_delta, logits_delta
+                    else:
+                        logits = torch.einsum("ne,paek->pank", embed, assign_W_torch_s)
+                        logits = logits.sum(dim=1)
+                        logits = logits.permute(1, 0, 2)
+                        solution = torch.argmax(logits, 2).to(PARTITION_DTYPE)
+                        del logits
+                    score = evaluation(g, solution)
+                    temp_score_list.append(score.detach())
+                    if best_score is None:
+                        best_score = score.detach()
+                        best_solution = solution.detach()
+                    else:
+                        mask = score < best_score
+                        best_score[mask] = score[mask]
+                        best_solution[:, mask] = solution[:, mask].detach()
+                        del mask
+                    del solution, score, assign_W_torch_s
+                del assign_W_torch
+
+            temp_score_list = torch.cat(temp_score_list, 0).cpu().tolist()
+            temp_min = min(temp_score_list)
+            if temp_min < global_min:
+                global_min = temp_min
+                unchange_cnt = 0
+            else:
+                unchange_cnt += 1
+            es.tell(assign_W, temp_score_list)
+            es.disp()
+            del assign_W
+        del es
+        print("best score after CMA-ES: ", best_score.min())
+        return best_solution, best_score, best_wb
+
     def CMA_ES_iterations(g, embed_list):
         best_solution_list = []
         best_score_list = []
+        warm = os.environ.get("HYSP_WARMSTART", "0") == "1"
+        ordim = int(os.environ.get("HYSP_ORDIM", "8"))
 
-        # conduct 5 runs of CMA-ES for each embedding
         for _ in range(N_CMA_ITE):
             for embed_idx, embed in enumerate(embed_list):
                 print("embed_idx: ", embed_idx)
-                # conduct CMA-ES
                 with torch.no_grad():
                     N_nodes, N_embed = embed.shape
-                    N_cma_ite = 50
-                    best_solution = None
-                    best_score = None
-                    sigma = 0.3
-                    Np = 3 # population size = N_batch * Np * Ns, where Np is the parallelization factor and Ns is the sequential factor
-                    Ns = 1
-                    Na = 1
-                    # Affine (K=2): |w|+1. Else HySpecPro projections: N_embed * K.
-                    cma_dim = (N_embed + 1) if use_affine else (N_embed * K * Na)
-                    es = cma.CMAEvolutionStrategy(np.zeros(cma_dim), sigma, {'popsize': N_batch * Np * Ns})
-                    unchange_cnt = 0
-                    global_min = 100000000.0
-                    RELU = torch.nn.ReLU().to(device)
-                    for _ in range(N_cma_ite):
-                        # stop if the best score has not improved for 3 consecutive iterations
-                        if unchange_cnt >= 5:
-                            break
-                        # sample a new population
-                        assign_W = es.ask()
-                        assign_W_np = np.array(assign_W, dtype=np.float32)
-                        temp_score_list = []
-                        if use_affine:
-                            # y_v = 1[x_v^T w + b > 0]. Same GPU matmul cost as origin-forced sign.
-                            wb = torch.from_numpy(assign_W_np).to(device).float()
-                            w = wb[:, :N_embed]
-                            b = wb[:, N_embed]
-                            logits = embed @ w.T + b
-                            solution = (logits > 0).to(PARTITION_DTYPE)
-                            del wb, w, b, logits
-                            score = evaluation(g, solution)
-                            temp_score_list.append(score.detach())
-                            if best_score is None:
-                                best_score = score.detach()
-                                best_solution = solution.detach()
-                            else:
-                                mask = score < best_score
-                                best_score[mask] = score[mask]
-                                best_solution[:, mask] = solution[:, mask].detach()
-                                del mask
-                            del solution, score
-                        else:
-                            assign_W_torch = torch.from_numpy(assign_W_np).reshape(-1, Na, N_embed, K).to(device).float()
-
-                            # evaluate the population
-                            for s in range(Ns):
-                                assign_W_torch_s = assign_W_torch[N_batch * Np * s : N_batch * Np * (s+1)]
-                                if K == 2:
-                                    # Binary case: argmax([x^T w0, x^T w1]) is
-                                    # equivalent to x^T(w1-w0) > 0.  This avoids
-                                    # materializing logits with shape [N, B, 2].
-                                    w_delta = (assign_W_torch_s[..., 1] - assign_W_torch_s[..., 0]).sum(dim=1)
-                                    logits_delta = embed @ w_delta.T
-                                    solution = (logits_delta > 0).to(PARTITION_DTYPE)
-                                    del w_delta, logits_delta
-                                else:
-                                    logits = torch.einsum('ne,paek->pank', embed, assign_W_torch_s)
-                                    logits = logits.sum(dim=1)
-                                    logits = logits.permute(1, 0, 2)
-                                    solution = torch.argmax(logits, 2).to(PARTITION_DTYPE)
-                                    del logits
-                                score = evaluation(g, solution)
-                                temp_score_list.append(score.detach())
-
-                                if best_score is None:
-                                    best_score = score.detach()
-                                    best_solution = solution.detach()
-                                else:
-                                    mask = score < best_score
-                                    best_score[mask] = score[mask]
-                                    best_solution[:,mask] = solution[:,mask].detach()
-                                    del mask
-
-                                del solution, score, assign_W_torch_s
-                            del assign_W_torch
-
-                        temp_score_list = torch.cat(temp_score_list, 0).cpu().tolist()
-                        # print("temp_score_list: ", len(temp_score_list))
-                        temp_min = min(temp_score_list)
-                        if temp_min < global_min:
-                            global_min = temp_min
-                            unchange_cnt = 0
-                        else:
-                            unchange_cnt += 1
-
-                        # update the CMA-ES with the population scores
-                        es.tell(assign_W, temp_score_list)
-                        es.disp()
-                        del assign_W
-                    del es
-                    print("best score after CMA-ES: ", best_score.min())
+                    do_warm = (
+                        warm and use_affine and drivers_path is not None
+                        and N_embed == 3 * ordim
+                        and os.environ.get("HYSP_SPEC_ONLY") != "1"
+                        and os.environ.get("HYSP_ASN", "0") != "1"
+                    )
+                    if do_warm:
+                        # Phase 1: spectral-only on X[:, :ordim] (== Xs of order X).
+                        # Guarantees a basej-equivalent halfspace before touching U/L.
+                        embed_spec = embed[:, :ordim]
+                        print(f"warm-start phase1: spectral-only {tuple(embed_spec.shape)}")
+                        sol1, sc1, wb1 = _cma_one_embed(embed_spec, tag="phase1-spec")
+                        if wb1 is None:
+                            wb1 = np.zeros(ordim + 1, dtype=np.float64)
+                        w_spec, b_spec = wb1[:ordim], wb1[ordim]
+                        # m0 = [w_spec*, 0_16, b*]; UL CMA_stds = 0.2 (Hansen CMA_stds).
+                        x0 = np.concatenate([w_spec, np.zeros(2 * ordim), [b_spec]])
+                        cma_stds = np.concatenate([
+                            np.ones(ordim),
+                            np.full(2 * ordim, 0.2),
+                            np.ones(1),
+                        ])
+                        pure = x0.copy()  # UL already 0
+                        print(
+                            f"warm-start phase2: order {N_embed}-d "
+                            f"from m0=[w_spec*,0_{2*ordim},b*] UL_stds=0.2"
+                        )
+                        sol2, sc2, _wb2 = _cma_one_embed(
+                            embed, x0=x0, cma_stds=cma_stds,
+                            inject_pure_spec=pure, tag="phase2-order",
+                        )
+                        # Keep phase1 discrete elites so cut floor is preserved.
+                        best_solution = torch.cat([sol1, sol2], dim=1)
+                        best_score = torch.cat([sc1, sc2], dim=0)
+                    else:
+                        best_solution, best_score, _ = _cma_one_embed(embed)
 
                 scores_sorted, indices = torch.sort(best_score)
                 best_score = best_score[indices[:3]]
@@ -489,7 +623,6 @@ def run_partitioner(design_root, design, device, tag, result_root, N_CMA_ITE, KW
 
                 best_solution_list.append(best_solution)
                 best_score_list.append(best_score)
-
 
         best_solution_all = torch.cat(best_solution_list, 1)
         best_score_all = torch.cat(best_score_list, 0)
@@ -615,10 +748,36 @@ def run_partitioner(design_root, design, device, tag, result_root, N_CMA_ITE, KW
             print(f"spectral-only X (no order): {tuple(X.shape)}")
         else:
             # dim spectral + hard U/L envelopes => 3*dim.
+            asn_on = os.environ.get("HYSP_ASN", "0") == "1"
             X = order_embedding_from_spectral(
-                eigvecs_cells_torch, load_driver_edges(drivers_path), dim=_ordim
+                eigvecs_cells_torch, load_driver_edges(drivers_path), dim=_ordim,
+                standardize=not asn_on,
             )
-            print(f"order embedding X: {tuple(X.shape)}")
+            print(f"order embedding X: {tuple(X.shape)} standardize={not asn_on}")
+        role_path = os.environ.get("HYSP_ROLE_NPY", "")
+        id_path = os.path.join(design_root, "global_ids.npy")
+        if role_path and os.path.exists(id_path):
+            role = np.load(role_path)
+            ids = np.load(id_path)
+            if ids.shape[0] != X.shape[0]:
+                raise ValueError(f"role ids {ids.shape[0]} != cells {X.shape[0]}")
+            if int(ids.max()) >= role.shape[0]:
+                raise ValueError("role id out of range")
+            R = torch.from_numpy(np.asarray(role[ids], dtype=np.float32)).to(device)
+            X = torch.cat([X, R], dim=1)
+            print(f"appended global role: {tuple(R.shape)} -> X {tuple(X.shape)}")
+        if os.environ.get("HYSP_ASN", "0") == "1":
+            raw = torch.cat([X, torch.ones(X.shape[0], 1, device=X.device, dtype=X.dtype)], dim=1)
+            raw_nrm = torch.linalg.vector_norm(raw, dim=1)
+            X, _div = augmented_spherical(X)
+            hat_nrm = torch.linalg.vector_norm(X, dim=1)
+            print(
+                f"ASN rows: n={X.shape[0]} D={X.shape[1]} "
+                f"raw ||[x,1]|| min/med/max="
+                f"{float(raw_nrm.min()):.3g}/{float(raw_nrm.median()):.3g}/{float(raw_nrm.max()):.3g} "
+                f"after min/max={float(hat_nrm.min()):.6f}/{float(hat_nrm.max()):.6f}"
+            )
+            del raw, raw_nrm, hat_nrm
         embed_list += [X]
     else:
         if os.environ.get("HYSP_BASE8") == "1":

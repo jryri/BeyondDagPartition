@@ -26,7 +26,7 @@ KEYWORDS = {
 }
 
 OUT_PINS = {
-    "Z", "ZN", "Q", "QN", "CO", "S", "SUM", "Y", "YN", "X", "XN",
+    "Z", "ZN", "Q", "QN", "CO", "S", "SUM", "Y", "YN", "X", "XN", "FVOUT",
 }
 IN_PINS = {
     "A", "A1", "A2", "A3", "A4", "B", "B1", "B2", "B3", "B4",

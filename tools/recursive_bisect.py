@@ -113,6 +113,35 @@ def _feedback(pi, nets, drv, rank_of):
     return F
 
 
+def quotient_deps(pi, nets, drv, k: int):
+    """How many ordered part pairs have at least one driver->sink net.
+
+    Also whether that  k-node quotient has a cycle (Kahn).
+    """
+    q = np.zeros((k, k), dtype=np.uint8)
+    for pins, d in zip(nets, drv):
+        if d < 0:
+            continue
+        src = int(pi[d])
+        for p in pins:
+            dst = int(pi[p])
+            if dst != src:
+                q[src, dst] = 1
+    d_quot = int(q.sum())
+    indeg = q.sum(axis=0).astype(np.int32)
+    stack = [i for i in range(k) if indeg[i] == 0]
+    seen = 0
+    while stack:
+        u = stack.pop()
+        seen += 1
+        for v in range(k):
+            if q[u, v]:
+                indeg[v] -= 1
+                if indeg[v] == 0:
+                    stack.append(v)
+    return d_quot, seen == k
+
+
 def metrics(pi: np.ndarray, nets, edges, k: int, n_random: int = 64):
     """C and F_net. For large k avoid k! : use topo-mean block order + samples."""
     n = len(pi)
@@ -127,6 +156,7 @@ def metrics(pi: np.ndarray, nets, edges, k: int, n_random: int = 64):
             C += 1
         hits = [p for p in pins if all(q == p or q in succ[p] for q in pins)]
         drv.append(hits[0] if len(hits) == 1 else -1)
+    d_quot, acyclic = quotient_deps(pi, nets, drv, k)
 
     # Exact min over permutations only for small k.
     if k <= 7:
@@ -135,7 +165,7 @@ def metrics(pi: np.ndarray, nets, edges, k: int, n_random: int = 64):
             F = _feedback(pi, nets, drv, np.array(perm, dtype=np.int32))
             best_F = F if best_F is None else min(best_F, F)
         bal = np.bincount(pi, minlength=k)
-        return C, best_F, bal
+        return C, best_F, bal, d_quot, acyclic
 
     cell_rank = _topo_rank(n, edges)
     mean_r = np.zeros(k, dtype=np.float64)
@@ -156,7 +186,7 @@ def metrics(pi: np.ndarray, nets, edges, k: int, n_random: int = 64):
         F = _feedback(pi, nets, drv, rank_of)
         best_F = F if best_F is None else min(best_F, F)
     bal = np.bincount(pi, minlength=k)
-    return C, best_F, bal
+    return C, best_F, bal, d_quot, acyclic
 
 
 def run_k2(hgr: Path, out_dir: Path, tag: str, drivers: Path | None, env: dict, lambda_f: float = 1.0) -> np.ndarray:
@@ -202,16 +232,16 @@ def main():
     ap.add_argument("--k", type=int, default=4)
     ap.add_argument(
         "--mode",
-        choices=["ours", "base", "basej"],
+        choices=["ours", "base", "basej", "warm", "role"],
         required=True,
-        help="base=C only; basej=spectral X + optimize J; ours=order X + optimize J",
+        help="base=C only; basej=spectral+J; ours=order+J; role=order plus global role; warm=spec then order",
     )
     ap.add_argument("--design-name", type=str, default="aes")
     ap.add_argument("--lambda_f", type=float, default=1.0, help="J = C + lambda_f * F_net")
     args = ap.parse_args()
     if args.k < 2 or (args.k & (args.k - 1)) != 0:
         raise SystemExit("k must be a power of two")
-    if args.mode in ("ours", "basej") and args.dag is None:
+    if args.mode in ("ours", "basej", "warm", "role") and args.dag is None:
         raise SystemExit(f"{args.mode} needs --dag")
 
     n, nets = read_hgr(args.hgr)
@@ -239,13 +269,23 @@ def main():
     env["CUDA_VISIBLE_DEVICES"] = "0"
     env["PYTHON"] = "/home/eda/anaconda3/envs/gnn_rtx5090/bin/python"
 
-    # base: cut only, 8-d spectral. basej: J with spectral X. ours: J with order X.
+    # base: cut only. basej: spectral+J. ours: order+J. warm: phase1 spec then phase2 order.
     env.pop("HYSP_SPEC_ONLY", None)
+    env.pop("HYSP_WARMSTART", None)
+    env.pop("HYSP_ROLE_NPY", None)
     if args.mode == "base":
         env["HYSP_BASE8"] = "1"
     elif args.mode == "basej":
         env["HYSP_SPEC_ONLY"] = "1"
         env["HYSP_ORDIM"] = env.get("HYSP_ORDIM", "8")
+    elif args.mode == "warm":
+        env["HYSP_WARMSTART"] = "1"
+        env["HYSP_ORDIM"] = env.get("HYSP_ORDIM", "8")
+    elif args.mode == "role":
+        env["HYSP_ORDIM"] = env.get("HYSP_ORDIM", "8")
+        if not os.environ.get("HYSP_ROLE_NPY"):
+            raise SystemExit("role mode needs HYSP_ROLE_NPY")
+        env["HYSP_ROLE_NPY"] = os.environ["HYSP_ROLE_NPY"]
 
     # labels grow as a binary tree of bisections
     pi = np.zeros(n, dtype=np.int32)
@@ -263,9 +303,11 @@ def main():
             hgr_p = work / "cells.hgr"
             write_hgr(hgr_p, sub_nets, n_sub)
             dag_p = None
-            if args.mode in ("ours", "basej"):
+            if args.mode in ("ours", "basej", "warm", "role"):
                 dag_p = work / "cell_dag.dot"
                 write_dag(dag_p, n_sub, sub_edges)
+            if args.mode == "role":
+                np.save(work / "global_ids.npy", old.astype(np.int64))
             print(
                 f"[bisect] level={level} group={gi} n={n_sub} "
                 f"nets={len(sub_nets)} dag_edges={len(sub_edges)}",
@@ -294,14 +336,17 @@ def main():
     out_pi = args.out_dir / f"{args.design_name}_k{args.k}_{args.mode}_pi.pt"
     torch.save(torch.from_numpy(pi), out_pi)
     print(f"wrote {out_pi}", flush=True)
-    C, F, bal = metrics(pi, nets, edges, args.k)
-    J = float(C) + args.lambda_f * float(F)
+    C, F, bal, d_quot, acyclic = metrics(pi, nets, edges, args.k)
+    # D_quot is the number of ordered part pairs with a driver->sink net.
+    J = float(C) + args.lambda_f * float(d_quot)
     summary = {
         "design": args.design_name,
         "k": args.k,
         "mode": args.mode,
         "lambda_f": args.lambda_f,
         "C": int(C),
+        "D_quot": int(d_quot),
+        "acyclic": bool(acyclic),
         "F_net": int(F),
         "J": J,
         "parts": bal.tolist(),
